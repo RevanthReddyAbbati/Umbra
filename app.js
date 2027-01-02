@@ -21,12 +21,23 @@ texture.getContext('2d').putImageData(grain,0,0)
 const mode=document.createElement('select')
 mode.setAttribute('aria-label','Image processing')
 mode.style.cssText='width:100%;background:#292b2e;color:white;border:1px solid #555;border-radius:8px;padding:10px;font:inherit;margin-top:16px'
-for(const [value,title] of Object.entries({auto:'Auto detect',photo:'Photo · shaded strips',ink:'Artwork · local contrast',manual:'Manual threshold'})){
+for(const [value,title] of Object.entries({auto:'Auto detect',comic:'Color illustration · outlines',photo:'Photo · shaded strips',ink:'Artwork · local contrast',manual:'Manual threshold'})){
  mode.add(new Option(title,value))
 }
 const hint=document.createElement('small')
 hint.style.cssText='display:block;margin-top:8px'
-controls.prepend(mode,hint)
+const portrait=document.createElement('button')
+portrait.textContent='Anime portrait preset'
+portrait.style.cssText='width:100%;margin-top:10px'
+portrait.onclick=()=>{
+ mode.value='comic'
+ invert.checked=false
+ // Put the center of the source below the 1/7-width opaque base.
+ ;[128,78,120,110,65,0,11].forEach((v,i)=>sliders[i].value=v)
+ positionBox.open=true
+ render()
+}
+controls.prepend(mode,hint,portrait)
 const positionBox=document.createElement('details')
 positionBox.style.marginTop='18px'
 positionBox.innerHTML='<summary style="cursor:pointer">Image position</summary><small>Move important details away from the solid center square.</small>'
@@ -43,11 +54,15 @@ new ResizeObserver(()=>{
 function processImage(data,contrast,boost){
  const size=700, count=size*size
  const levels=new Float32Array(count),hist=new Uint32Array(256)
- let total=0
+ let total=0,saturated=0,flatColor=0
  for(let i=0;i<count;i++){
   const p=i*4
   if(!data[p+3])continue
   const v=Math.round(.299*data[p]+.587*data[p+1]+.114*data[p+2])
+  if(Math.max(data[p],data[p+1],data[p+2])-Math.min(data[p],data[p+1],data[p+2])>55){
+   saturated++
+   if(i%size>=4&&i>=4*size&&colorDistance(p,p-16)<14&&colorDistance(p,p-16*size)<14)flatColor++
+  }
   levels[i]=v
   hist[v]++
   total++
@@ -61,8 +76,12 @@ function processImage(data,contrast,boost){
  if(hi-lo<12){lo=0;hi=255}
  let middle=0
  for(let i=0;i<256;i++)if(i>lo+.1*(hi-lo)&&i<hi-.1*(hi-lo))middle+=hist[i]
- const style=mode.value==='auto'?(middle>total*.18?'photo':'ink'):mode.value
- hint.textContent={photo:'Photo · Varying strip widths simulate shades. Lower detail for easier cutting.',ink:'Artwork · Local contrast brings out lines in light and dark areas.',manual:'Manual · One brightness cutoff for the whole image.'}[style]
+ function colorDistance(a,b){
+  return Math.max(Math.abs(data[a]-data[b]),Math.abs(data[a+1]-data[b+1]),Math.abs(data[a+2]-data[b+2]))
+ }
+ const illustration=saturated>total*.14&&flatColor>saturated*.55
+ const style=mode.value==='auto'?(illustration?'comic':middle>total*.18?'photo':'ink'):mode.value
+ hint.textContent={comic:'Color illustration · Keeps ink and color boundaries. Use the portrait preset if the center hides the face.',photo:'Photo · Varying strip widths simulate shades. Lower detail for easier cutting.',ink:'Artwork · Local contrast brings out lines in light and dark areas.',manual:'Manual · One brightness cutoff for the whole image.'}[style]
  // Summed-area table for constant-time neighborhood averages.
  const sums=new Float64Array(701*701)
  function integrate(){
@@ -89,12 +108,26 @@ function processImage(data,contrast,boost){
  if(style!=='manual'){
   for(let i=0;i<count;i++){
    const v=levels[i],avg=mean(i%700,Math.floor(i/700),20)
+   if(style==='comic'){
+    // Trace the darker side of a color transition, including hues of similar luminance.
+    const p=i*4,x=i%size
+    let edge=0
+    if(data[p+3]>200&&x>=2&&x<size-2&&i>=2*size&&i<count-2*size){
+     for(const q of [p-8,p+8,p-8*size,p+8*size]){
+      const delta=(data[q]-data[p])*.299+(data[q+1]-data[p+1])*.587+(data[q+2]-data[p+2])*.114
+      if(data[q+3]&&delta*(invert.checked?-1:1)>=0)edge=Math.max(edge,colorDistance(p,q)-24)
+     }
+    }
+    const darken=Math.max(edge*1.55,(avg-v)*2.6,0)*boost/65
+    levels[i]=Math.max(0,Math.min(255,128+(v-128)*contrast/100-darken))
+    continue
+   }
    const local=(v-avg)*boost/100*(style==='ink'?2.6:2.1)
    levels[i]=Math.min(255,Math.max(0,128+(v-128)*contrast/100+local))
   }
   integrate()
  }
- return {style,mean}
+ return {style,mean,levels}
 }
 
 // Find paths to the base minimizing the number of white gaps to bridge.
@@ -135,7 +168,7 @@ function render(){
  const w=thumb.naturalWidth*scale,h=thumb.naturalHeight*scale
  ctx.drawImage(thumb,(700-w)/2+7*panX,(700-h)/2+7*panY,w,h)
  const pixels=ctx.getImageData(0,0,700,700).data
- const {style,mean}=processImage(pixels,contrast,boost)
+ const {style,mean,levels}=processImage(pixels,contrast,boost)
  for(const slider of sliders.slice(3,5))slider.parentElement.hidden=style==='manual'
  const glow=g.createRadialGradient(700,500,0,700,500,730)
  ;['#ffe6a1','#ffbe55','#cb6920','#59280f','#24150f'].forEach((color,i)=>glow.addColorStop(i/4,color))
@@ -154,7 +187,17 @@ function render(){
    for(let r=0;r<side;r++) [x,y]=[-y,x]
    // Average across the expanding footprint near the open rim.
    const radius=Math.min(14,Math.floor(dx*k*.75))
-   const value=mean(Math.floor(350+2*x),Math.floor(350+2*y),radius)
+   const px=Math.floor(350+2*x),py=Math.floor(350+2*y)
+   let value=mean(px,py,radius)
+   if(style==='comic'){
+    // Sample thin ink across the projected cell instead of only at its center.
+    const r=Math.min(10,Math.max(1,Math.round(dx*k*.85)))
+    let darkest=value
+    for(let yy=Math.max(0,py-r);yy<=Math.min(699,py+r);yy++)
+     for(let xx=Math.max(0,px-r);xx<=Math.min(699,px+r);xx++)
+      darkest=Math.min(darkest,levels[yy*700+xx])
+    value=.42*value+.58*darkest
+   }
    if(style==='photo'){
     const density=Math.min(1,Math.max(0,.5+(threshold-value)/205))
     const stripe=Math.abs((i%3)-1)
